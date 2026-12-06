@@ -1,0 +1,16 @@
+{
+  "name": "macctl",
+  "version": "0.1.0",
+  "description": "Inspect macOS AppleScript dictionaries (sdef) safely and run AppleScript/JXA with argv forwarding for AI agents.",
+  "type": "module",
+  "bin": {
+    "macctl": "./macctl.mjs"
+  },
+  "license": "MIT",
+  "author": "Flavio Copes",
+  "homepage": "https://flaviocopes.com/applescript/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/flaviocopes/macctl.git"
+  }
+}
