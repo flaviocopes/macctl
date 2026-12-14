@@ -38,11 +38,25 @@ const MANIFEST = {
       command: 'macctl run script.applescript --json -- "arg 1" "arg 2"',
     },
     {
+      description:
+        'Run with a hard timeout and actionable error hints (-1743, -1728, -1712)',
+      command: 'macctl run script.applescript --timeout 20 --json',
+    },
+    {
       description: 'Send a native macOS notification safely',
       command: 'macctl notify "Tests passed" --title "Agent"',
     },
   ],
   changelog: [
+    {
+      version: 'unreleased',
+      date: '2026-12-14',
+      changes: [
+        'sdef summaries now include direct parameters, result types, enumerations, record and value types',
+        'run enforces a timeout (default 60s, --timeout <s>) and adds hints for -1743/-1728/-1712/-600/-609',
+        'apps hides background-only helpers by default (--all shows them)',
+      ],
+    },
     {
       version: '0.1.0',
       date: '2026-12-06',
@@ -73,6 +87,60 @@ function readPlist(plistPath) {
   }
 }
 
+function plistTrue(value) {
+  if (value === true || value === 1) return true
+  return (
+    typeof value === 'string' && ['yes', 'true', '1'].includes(value.toLowerCase())
+  )
+}
+
+const DEFAULT_TIMEOUT_S = 60
+const HINTS = {
+  timeout:
+    'Timed out: the script is probably blocked by a dialog (TCC prompt or app modal). Grant the permission in the UI, then run it again; do not retry from a headless shell.',
+  '-1743':
+    'Automation permission denied (-1743). A human must allow this app under System Settings > Privacy & Security > Automation, then rerun. Retrying from this shell only re-queues the blocked request.',
+  '-1728':
+    'Object or property not found (-1728). Re-read the dictionary with `macctl sdef <App>` and use an existing class or property.',
+  '-1712':
+    'Apple Event timed out (-1712): the app is busy or showing a modal dialog.',
+  '-600': 'Application is not running (-600).',
+  '-609': 'Connection is invalid (-609): the app quit while the script ran.',
+  '-2700':
+    'The app does not understand this command (-2700): it is not in its dictionary.',
+  '-2741': 'Compile error (-2741): run `macctl check` first and read its message.',
+}
+
+function hintFor(text) {
+  if (!text) return null
+  for (const code of Object.keys(HINTS)) {
+    if (code !== 'timeout' && text.includes(code)) return HINTS[code]
+  }
+  return null
+}
+
+function resolveTimeoutMs(raw) {
+  if (raw === undefined) return DEFAULT_TIMEOUT_S * 1000
+  const seconds = Number(raw)
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    console.error(`Invalid --timeout: ${raw} (expected seconds > 0)`)
+    process.exit(1)
+  }
+  return Math.round(seconds * 1000)
+}
+
+function innerTypes(body) {
+  if (!body) return null
+  const types = []
+  const re = /<type\b([^>]*)/g
+  let m
+  while ((m = re.exec(body))) {
+    const t = attr(m[1], 'type')
+    if (t) types.push(t)
+  }
+  return types.length ? types.join('|') : null
+}
+
 function resolveSdefFile(appPath, plist) {
   const name = plist?.OSAScriptingDefinition
   if (!name) return null
@@ -89,10 +157,7 @@ function inspectApp(appPath) {
   if (!fs.existsSync(plistPath)) return null
   const plist = readPlist(plistPath)
   if (!plist) return null
-  const enabledRaw = plist.NSAppleScriptEnabled
-  const scriptable =
-    enabledRaw === true ||
-    (typeof enabledRaw === 'string' && enabledRaw.toLowerCase() === 'yes')
+  const scriptable = plistTrue(plist.NSAppleScriptEnabled)
   const sdefPath = resolveSdefFile(appPath, plist)
   const sdefBytes = sdefPath ? fs.statSync(sdefPath).size : 0
   return {
@@ -102,6 +167,7 @@ function inspectApp(appPath) {
     scriptable,
     sdefPath,
     sdefBytes,
+    backgroundOnly: plistTrue(plist.LSUIElement) || plistTrue(plist.LSBackgroundOnly),
   }
 }
 
@@ -194,11 +260,26 @@ function parseSdef(xml, suiteFilter) {
         const opt = attr(pm[1], 'optional') === 'yes' ? '?' : ''
         if (pName) params.push(`${pName}${opt}: ${pType}`)
       }
-      commands.push({
+      const command = {
         name: cName,
         description: attr(cm[1], 'description') || '',
         params,
-      })
+      }
+      const directParam = cBody.match(
+        /<direct-parameter\b([^>]*?)(?:\/>|>([\s\S]*?)<\/direct-parameter>)/,
+      )
+      if (directParam) {
+        command.direct =
+          attr(directParam[1], 'type') || innerTypes(directParam[2]) || 'any'
+      }
+      const resultType = cBody.match(
+        /<result\b([^>]*?)(?:\/>|>([\s\S]*?)<\/result>)/,
+      )
+      if (resultType) {
+        command.result =
+          attr(resultType[1], 'type') || innerTypes(resultType[2]) || 'any'
+      }
+      commands.push(command)
     }
 
     const classes = []
@@ -221,7 +302,48 @@ function parseSdef(xml, suiteFilter) {
       classes.push({ name: lName, elements, properties })
     }
 
-    suites.push({ name: suiteName, commands, classes })
+    const enumerations = []
+    const enumRe = /<enumeration\b([^>]*)>([\s\S]*?)<\/enumeration>/g
+    let em2
+    while ((em2 = enumRe.exec(body))) {
+      const eName = attr(em2[1], 'name')
+      if (!eName) continue
+      const values = []
+      const valRe = /<enumerator\b([^>]*)/g
+      let vm
+      while ((vm = valRe.exec(em2[2]))) {
+        const vName = attr(vm[1], 'name')
+        if (vName) values.push(vName)
+      }
+      enumerations.push({ name: eName, values })
+    }
+
+    const recordTypes = []
+    const recRe = /<record-type\b([^>]*?)(?:\/>|>([\s\S]*?)<\/record-type>)/g
+    let rm
+    while ((rm = recRe.exec(body))) {
+      const rName = attr(rm[1], 'name')
+      if (!rName || attr(rm[1], 'hidden') === 'yes') continue
+      const { properties } = parseMembers(rm[2] || '')
+      recordTypes.push({ name: rName, properties })
+    }
+
+    const valueTypes = []
+    const valTypeRe = /<value-type\b([^>]*?)(?:\/>|>)/g
+    let vt
+    while ((vt = valTypeRe.exec(body))) {
+      const vName = attr(vt[1], 'name')
+      if (vName) valueTypes.push(vName)
+    }
+
+    suites.push({
+      name: suiteName,
+      commands,
+      classes,
+      enumerations,
+      recordTypes,
+      valueTypes,
+    })
   }
   return suites
 }
@@ -260,11 +382,12 @@ ${MANIFEST.summary}
 Usage: macctl <command> [options]
 
 Commands:
-  apps [--scriptable] [--json]               List installed Mac apps and sdef status
+  apps [--scriptable] [--all] [--json]       List installed Mac apps and sdef status
   sdef <App> [--suite <name>] [--json]       Summarize an app's scripting dictionary
   check <file> [--jxa] [--json]              Validate syntax via osacompile without running
-  run <file-or-code> [--jxa] [--dry-run] [--json] [-- <args...>]
+  run <file-or-code> [--jxa] [--dry-run] [--json] [--timeout <s>] [-- <args...>]
                                              Run AppleScript/JXA with safe argv passing
+                                             (default timeout 60s; exit 124 on timeout)
   notify <msg> [--title <t>] [--subtitle <s>] [--sound <n>] [--dry-run]
                                              Send a macOS notification safely
   capabilities [--json]                      Show the agent-ready capability manifest
@@ -306,7 +429,8 @@ function main() {
       a === '--suite' ||
       a === '--title' ||
       a === '--subtitle' ||
-      a === '--sound'
+      a === '--sound' ||
+      a === '--timeout'
     ) {
       kv[a.slice(2)] = ownArgs[++i]
     } else if (a === '-h') {
@@ -340,6 +464,7 @@ function main() {
 
   if (cmd === 'apps') {
     let apps = scanApps()
+    if (!flags.has('all')) apps = apps.filter((a) => !a.backgroundOnly)
     if (flags.has('scriptable')) {
       apps = apps.filter((a) => a.scriptable && a.sdefPath)
     }
@@ -394,8 +519,10 @@ function main() {
         if (s.commands.length) {
           lines.push('Commands:')
           for (const c of s.commands) {
+            const direct = c.direct ? ` «${c.direct}»` : ''
             const sig = c.params.length ? ` (${c.params.join(', ')})` : ''
-            lines.push(`  - ${c.name}${sig}`)
+            const result = c.result ? ` ⇒ ${c.result}` : ''
+            lines.push(`  - ${c.name}${direct}${sig}${result}`)
           }
         }
         if (s.classes.length) {
@@ -409,6 +536,27 @@ function main() {
               : ''
             lines.push(`  - ${cl.name}${elems}${props}`)
           }
+        }
+        if (s.enumerations.length) {
+          lines.push('Enumerations:')
+          for (const e of s.enumerations) {
+            const shown = e.values.slice(0, 16)
+            const more =
+              e.values.length > 16 ? `, +${e.values.length - 16} more` : ''
+            lines.push(`  - ${e.name}: ${shown.join(', ')}${more}`)
+          }
+        }
+        if (s.recordTypes.length) {
+          lines.push('Record types:')
+          for (const r of s.recordTypes) {
+            const props = r.properties.length
+              ? ` { ${r.properties.join(', ')} }`
+              : ''
+            lines.push(`  - ${r.name}${props}`)
+          }
+        }
+        if (s.valueTypes.length) {
+          lines.push(`Value types: ${s.valueTypes.join(', ')}`)
         }
       }
       console.log(lines.join('\n'))
@@ -426,7 +574,18 @@ function main() {
       flags.has('jxa') || file.endsWith('.js') ? 'JavaScript' : 'AppleScript'
     const res = compileCheck(null, lang, file)
     if (asJson) {
-      console.log(JSON.stringify({ file, language: lang, ...res }, null, 2))
+      console.log(
+        JSON.stringify(
+          {
+            file,
+            language: lang,
+            ...res,
+            hint: res.ok ? null : hintFor(res.error),
+          },
+          null,
+          2,
+        ),
+      )
     } else {
       console.log(
         res.ok ? `OK (${lang}): ${file}` : `ERROR (${lang}): ${res.error}`,
@@ -456,7 +615,13 @@ function main() {
         lang,
         isFile ? target : null,
       )
-      const payload = { dryRun: true, language: lang, args: passArgs, ...check }
+      const payload = {
+        dryRun: true,
+        language: lang,
+        args: passArgs,
+        ...check,
+        hint: check.ok ? null : hintFor(check.error),
+      }
       console.log(
         asJson
           ? JSON.stringify(payload, null, 2)
@@ -477,10 +642,13 @@ function main() {
     }
 
     const start = performance.now()
+    const timeoutMs = resolveTimeoutMs(kv.timeout)
     try {
       const stdout = execFileSync('osascript', osaArgs, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
       }).trimEnd()
       const durationMs = Math.round(performance.now() - start)
       if (asJson) {
@@ -492,19 +660,31 @@ function main() {
       }
     } catch (err) {
       const durationMs = Math.round(performance.now() - start)
-      const stderr = (err.stderr || err.message).trim()
+      const timedOut = Boolean(err.killed || err.signal)
+      const stderr = timedOut
+        ? `timed out after ${timeoutMs / 1000}s`
+        : (err.stderr || err.message).trim()
+      const hint = timedOut ? HINTS.timeout : hintFor(stderr)
       if (asJson) {
         console.log(
           JSON.stringify(
-            { ok: false, exitCode: err.status ?? 1, durationMs, stderr },
+            {
+              ok: false,
+              exitCode: timedOut ? 124 : (err.status ?? 1),
+              durationMs,
+              timedOut,
+              stderr,
+              hint,
+            },
             null,
             2,
           ),
         )
       } else {
         console.error(stderr)
+        if (hint) console.error(hint)
       }
-      process.exit(err.status ?? 1)
+      process.exit(timedOut ? 124 : (err.status ?? 1))
     }
     return
   }
